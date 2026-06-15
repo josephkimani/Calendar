@@ -42,6 +42,7 @@ import org.fossify.calendar.dialogs.SelectEventColorDialog
 import org.fossify.calendar.extensions.calDAVHelper
 import org.fossify.calendar.extensions.calendarsDB
 import org.fossify.calendar.extensions.cancelNotification
+import org.fossify.calendar.extensions.computeStartEndSeconds
 import org.fossify.calendar.extensions.config
 import org.fossify.calendar.extensions.eventsDB
 import org.fossify.calendar.extensions.eventsHelper
@@ -173,6 +174,7 @@ class EventActivity : SimpleActivity() {
     private val LAT_LON_PATTERN =
         "^[-+]?([1-8]?\\d(\\.\\d+)?|90(\\.0+)?)([,;])\\s*[-+]?(180(\\.0+)?|((1[0-7]\\d)|([1-9]?\\d))(\\.\\d+)?)\$"
     private val SELECT_TIME_ZONE_INTENT = 1
+    private val SELECT_END_TIME_ZONE_INTENT = 2
 
     private var mIsAllDayEvent = false
     private var mReminder1Minutes = REMINDER_OFF
@@ -350,9 +352,15 @@ class EventActivity : SimpleActivity() {
 
         savedInstanceState.apply {
             mEvent = getSerializable(EVENT) as Event
+            mEvent.timeZone = getString(TIME_ZONE) ?: TimeZone.getDefault().id
             mEventStartDateTime = Formatter.getDateTimeFromTS(getLong(START_TS))
             mEventEndDateTime = Formatter.getDateTimeFromTS(getLong(END_TS))
-            mEvent.timeZone = getString(TIME_ZONE) ?: TimeZone.getDefault().id
+            if (config.allowChangingTimeZones && !mEvent.getIsAllDay()) {
+                mEventStartDateTime =
+                    mEventStartDateTime.withZone(DateTimeZone.forID(mEvent.getTimeZoneString()))
+                mEventEndDateTime =
+                    mEventEndDateTime.withZone(DateTimeZone.forID(mEvent.getEndTimeZoneString()))
+            }
 
             mReminder1Minutes = getInt(REMINDER_1_MINUTES)
             mReminder2Minutes = getInt(REMINDER_2_MINUTES)
@@ -396,11 +404,16 @@ class EventActivity : SimpleActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, resultData: Intent?) {
         if (
-            requestCode == SELECT_TIME_ZONE_INTENT
+            (requestCode == SELECT_TIME_ZONE_INTENT || requestCode == SELECT_END_TIME_ZONE_INTENT)
             && resultCode == RESULT_OK && resultData?.hasExtra(TIME_ZONE) == true
         ) {
             val timeZone = resultData.getSerializableExtra(TIME_ZONE) as MyTimeZone
-            mEvent.timeZone = timeZone.zoneName
+            if (requestCode == SELECT_END_TIME_ZONE_INTENT) {
+                mEvent.endTimeZone = timeZone.zoneName
+            } else {
+                // an empty end zone keeps following the start zone (DigiCal-style seeding)
+                mEvent.timeZone = timeZone.zoneName
+            }
             updateTimeZoneText()
         }
         super.onActivityResult(requestCode, resultCode, resultData)
@@ -484,7 +497,8 @@ class EventActivity : SimpleActivity() {
         eventStartTime.setOnClickListener { setupStartTime() }
         eventEndDate.setOnClickListener { setupEndDate() }
         eventEndTime.setOnClickListener { setupEndTime() }
-        eventTimeZone.setOnClickListener { setupTimeZone() }
+        eventStartTimeZone.setOnClickListener { setupTimeZone(isEnd = false) }
+        eventEndTimeZone.setOnClickListener { setupTimeZone(isEnd = true) }
 
         eventAllDay.setOnCheckedChangeListener { _, isChecked -> toggleAllDay(isChecked) }
         eventRepetition.setOnClickListener { showRepeatIntervalDialog() }
@@ -611,22 +625,11 @@ class EventActivity : SimpleActivity() {
             val newEndTS = mEventEndDateTime.withTimeAtStartOfDay().withHourOfDay(12).seconds()
             return Pair(newStartTS, newEndTS)
         } else {
-            val offset = if (
-                !config.allowChangingTimeZones
-                || mEvent.getTimeZoneString().equals(mOriginalTimeZone, true)
-            ) {
-                0
-            } else {
-                val original = mOriginalTimeZone.ifEmpty { DateTimeZone.getDefault().id }
-                val millis = System.currentTimeMillis()
-                val newOffset = DateTimeZone.forID(mEvent.getTimeZoneString()).getOffset(millis)
-                val oldOffset = DateTimeZone.forID(original).getOffset(millis)
-                (newOffset - oldOffset) / 1000L
-            }
-
-            val newStartTS = mEventStartDateTime.seconds() - offset
-            val newEndTS = mEventEndDateTime.seconds() - offset
-            return Pair(newStartTS, newEndTS)
+            // interpret each wall-clock in its own zone; empty end zone follows the start zone
+            return computeStartEndSeconds(
+                mEventStartDateTime, mEvent.getTimeZoneString(),
+                mEventEndDateTime, mEvent.getEndTimeZoneString()
+            )
         }
     }
 
@@ -662,7 +665,6 @@ class EventActivity : SimpleActivity() {
         return binding.eventTitle.text.toString() != mEvent.title ||
                 binding.eventLocation.text.toString() != mEvent.location ||
                 binding.eventDescription.text.toString() != mEvent.description ||
-                binding.eventTimeZone.text != mEvent.getTimeZoneString() ||
                 reminders != mEvent.getReminders() ||
                 mRepeatInterval != mEvent.repeatInterval ||
                 mRepeatRule != mEvent.repeatRule ||
@@ -719,7 +721,7 @@ class EventActivity : SimpleActivity() {
                 mEventStartDateTime = Formatter.getDateTimeFromTS(realStart)
                     .withZone(DateTimeZone.forID(mOriginalTimeZone))
                 mEventEndDateTime = Formatter.getDateTimeFromTS(realStart + duration)
-                    .withZone(DateTimeZone.forID(mOriginalTimeZone))
+                    .withZone(DateTimeZone.forID(mEvent.getEndTimeZoneString()))
             } catch (e: Exception) {
                 showErrorToast(e)
                 mEventStartDateTime = Formatter.getDateTimeFromTS(realStart)
@@ -1518,9 +1520,9 @@ class EventActivity : SimpleActivity() {
 
     private fun showOrHideTimeZone() {
         val allowChangingTimeZones = config.allowChangingTimeZones && !mIsAllDayEvent
-        binding.eventTimeZoneDivider.beVisibleIf(allowChangingTimeZones)
-        binding.eventTimeZoneImage.beVisibleIf(allowChangingTimeZones)
-        binding.eventTimeZone.beVisibleIf(allowChangingTimeZones)
+        binding.eventStartTimeZone.beVisibleIf(allowChangingTimeZones)
+        binding.eventEndTimeZone.beVisibleIf(allowChangingTimeZones)
+        updateLocalTimeText()
     }
 
     private fun shareEvent() {
@@ -1686,6 +1688,7 @@ class EventActivity : SimpleActivity() {
             importId = newImportId
             timeZone =
                 if (mIsAllDayEvent || timeZone.isEmpty()) DateTimeZone.getDefault().id else timeZone
+            endTimeZone = if (mIsAllDayEvent) "" else endTimeZone
             flags = mEvent.flags.addBitIf(binding.eventAllDay.isChecked, FLAG_ALL_DAY)
             repeatLimit = if (repeatInterval == 0) 0 else mRepeatLimit
             repeatRule = mRepeatRule
@@ -1831,7 +1834,39 @@ class EventActivity : SimpleActivity() {
     }
 
     private fun updateTimeZoneText() {
-        binding.eventTimeZone.text = mEvent.getTimeZoneString()
+        binding.eventStartTimeZone.text = formatTimeZoneLabel(mEvent.getTimeZoneString())
+        binding.eventEndTimeZone.text = formatTimeZoneLabel(mEvent.getEndTimeZoneString())
+        updateLocalTimeText()
+    }
+
+    private fun formatTimeZoneLabel(zoneId: String): String {
+        val offset = DateTimeZone.forID(zoneId).getOffset(mEventStartDateTime.millis) / 1000 / 60
+        val sign = if (offset < 0) "-" else "+"
+        val hours = Math.abs(offset) / 60
+        val minutes = Math.abs(offset) % 60
+        val gmt = if (minutes == 0) "GMT$sign$hours" else "GMT$sign$hours:%02d".format(minutes)
+        return "$zoneId ($gmt)"
+    }
+
+    private fun updateLocalTimeText() {
+        val deviceZone = DateTimeZone.getDefault().id
+        val startZone = mEvent.getTimeZoneString()
+        val endZone = mEvent.getEndTimeZoneString()
+        val differs = !startZone.equals(deviceZone, true) || !endZone.equals(deviceZone, true)
+        binding.eventLocalTime.beVisibleIf(
+            differs && config.allowChangingTimeZones && !mIsAllDayEvent
+        )
+        if (!differs) {
+            return
+        }
+
+        val (startTS, endTS) = computeStartEndSeconds(
+            mEventStartDateTime, startZone, mEventEndDateTime, endZone
+        )
+        val localStart = Formatter.getTimeFromTS(this, startTS)
+        val localEnd = Formatter.getTimeFromTS(this, endTS)
+        binding.eventLocalTime.text =
+            getString(R.string.in_local_time, deviceZone, localStart, localEnd)
     }
 
     private fun checkStartEndValidity() {
@@ -2020,11 +2055,17 @@ class EventActivity : SimpleActivity() {
         }
     }
 
-    private fun setupTimeZone() {
+    private fun setupTimeZone(isEnd: Boolean) {
         hideKeyboard()
         Intent(this, SelectTimeZoneActivity::class.java).apply {
-            putExtra(CURRENT_TIME_ZONE, mEvent.getTimeZoneString())
-            startActivityForResult(this, SELECT_TIME_ZONE_INTENT)
+            putExtra(
+                CURRENT_TIME_ZONE,
+                if (isEnd) mEvent.getEndTimeZoneString() else mEvent.getTimeZoneString()
+            )
+            startActivityForResult(
+                this,
+                if (isEnd) SELECT_END_TIME_ZONE_INTENT else SELECT_TIME_ZONE_INTENT
+            )
         }
     }
 
@@ -2403,7 +2444,6 @@ class EventActivity : SimpleActivity() {
         val textColor = getProperTextColor()
         arrayOf(
             eventTimeImage,
-            eventTimeZoneImage,
             eventRepetitionImage,
             eventReminderImage,
             eventCalendarImage,
